@@ -5,11 +5,14 @@ const http = std.http;
 const net = std.net;
 const process = std.process;
 
-const version_text = "0.1.2";
+const version_text = "0.1.3";
 
 const default_port: u16 = 8080;
 const max_header_value_len: usize = 4096;
 const max_line_len: usize = 16384;
+// HND strictly accounts virtual memory for each thread. The largest local
+// buffer is a 16 KiB output line; keep headroom without reserving 16 MiB.
+const worker_stack = std.Thread.SpawnConfig{ .stack_size = 256 * 1024 };
 
 const Config = struct {
     allocator: Allocator,
@@ -24,19 +27,13 @@ const Shared = struct {
     ws: *http.Server.WebSocket,
     stream: net.Stream,
     child: process.Child,
+    pid: std.posix.pid_t,
+    stdin: ?std.fs.File,
     child_exited: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     pipe_threads_done: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
     stream_closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     write_mutex: std.Thread.Mutex = .{},
     close_mutex: std.Thread.Mutex = .{},
-
-    fn closeStream(self: *Shared) void {
-        self.close_mutex.lock();
-        defer self.close_mutex.unlock();
-        if (self.stream_closed.load(.acquire)) return;
-        self.stream_closed.store(true, .release);
-        self.stream.close();
-    }
 
     fn gracefulCloseStream(self: *Shared) void {
         self.close_mutex.lock();
@@ -44,17 +41,17 @@ const Shared = struct {
         if (self.stream_closed.load(.acquire)) return;
         std.Thread.sleep(1000 * std.time.ns_per_ms);
         self.stream_closed.store(true, .release);
-        self.stream.close();
+        // Wake the reader; the connection thread owns the descriptor.
+        std.posix.shutdown(self.stream.handle, .both) catch {};
     }
 
     fn terminateChild(self: *Shared) void {
-        if (self.child_exited.load(.acquire)) return;
-        if (self.child.stdin) |*stdin_file| {
-            stdin_file.close();
-            self.child.stdin = null;
+        if (self.stdin) |file| {
+            file.close();
+            self.stdin = null;
         }
-        if (builtin.os.tag != .windows) {
-            std.posix.kill(self.child.id, std.posix.SIG.TERM) catch {};
+        if (!self.child_exited.load(.acquire)) {
+            std.posix.kill(self.pid, std.posix.SIG.TERM) catch {};
         }
     }
 
@@ -127,10 +124,14 @@ pub fn main() !void {
             if (shutdown_requested.load(.acquire)) break;
             continue;
         };
-        const thread = try std.Thread.spawn(.{}, connectionThreadMain, .{ConnectionThreadArgs{
+        const thread = std.Thread.spawn(worker_stack, connectionThreadMain, .{ConnectionThreadArgs{
             .config = config,
             .connection = connection,
-        }});
+        }}) catch |err| {
+            connection.stream.close();
+            std.log.err("connection thread: {s}", .{@errorName(err)});
+            continue;
+        };
         thread.detach();
     }
 
@@ -297,28 +298,42 @@ fn serveWebSocket(config: *const Config, ws: *http.Server.WebSocket, connection:
     child.stderr_behavior = .Pipe;
     try child.spawn();
 
+    // Child.wait() normally closes the pipe descriptors. Transfer each one
+    // to its I/O owner before starting the waiter.
+    var stdout_file = child.stdout.?;
+    var stderr_file = child.stderr.?;
+    defer stdout_file.close();
+    defer stderr_file.close();
+    const stdin = child.stdin;
+    child.stdin = null;
+    child.stdout = null;
+    child.stderr = null;
+
     var shared = Shared{
         .allocator = arena,
         .ws = ws,
         .stream = connection.stream,
         .child = child,
+        .pid = child.id,
+        .stdin = stdin,
     };
-
-    var stdout_file = shared.child.stdout.?;
-    var stderr_file = shared.child.stderr.?;
-
-    const stdout_thread = try std.Thread.spawn(.{}, pipeThreadMain, .{PipeThreadArgs{ .shared = &shared, .file = &stdout_file }});
-    const stderr_thread = try std.Thread.spawn(.{}, pipeThreadMain, .{PipeThreadArgs{ .shared = &shared, .file = &stderr_file }});
-    const wait_thread = try std.Thread.spawn(.{}, waitThreadMain, .{WaitThreadArgs{ .shared = &shared }});
-
+    var stdout_thread: ?std.Thread = null;
+    var stderr_thread: ?std.Thread = null;
+    var wait_thread: ?std.Thread = null;
+    defer {
+        shared.terminateChild();
+        if (wait_thread) |thread| {
+            thread.join();
+        } else {
+            _ = shared.child.wait() catch {};
+        }
+        if (stdout_thread) |thread| thread.join();
+        if (stderr_thread) |thread| thread.join();
+    }
+    stdout_thread = try std.Thread.spawn(worker_stack, pipeThreadMain, .{PipeThreadArgs{ .shared = &shared, .file = &stdout_file }});
+    stderr_thread = try std.Thread.spawn(worker_stack, pipeThreadMain, .{PipeThreadArgs{ .shared = &shared, .file = &stderr_file }});
+    wait_thread = try std.Thread.spawn(worker_stack, waitThreadMain, .{WaitThreadArgs{ .shared = &shared }});
     readLoop(&shared);
-
-    shared.terminateChild();
-
-    wait_thread.join();
-    stdout_thread.join();
-    stderr_thread.join();
-    shared.gracefulCloseStream();
 }
 
 fn readLoop(shared: *Shared) void {
@@ -329,7 +344,7 @@ fn readLoop(shared: *Shared) void {
                 shared.writeFrame(msg.data, .pong) catch break;
             },
             .text, .binary => {
-                if (shared.child.stdin) |*stdin_file| {
+                if (shared.stdin) |*stdin_file| {
                     stdin_file.writeAll(msg.data) catch break;
                     stdin_file.writeAll("\n") catch break;
                 } else break;

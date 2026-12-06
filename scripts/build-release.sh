@@ -29,7 +29,8 @@ find_latest_zig() {
     local candidates=()
     local path
     if [[ -n "${ZIG:-}" ]]; then
-        candidates+=("$ZIG")
+        printf '%s\n' "$ZIG"
+        return
     fi
     if command -v zig >/dev/null 2>&1; then
         candidates+=("$(command -v zig)")
