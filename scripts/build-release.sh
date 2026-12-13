@@ -193,7 +193,7 @@ build_target() {
         esac
         if [[ -n "$upx_bin" ]]; then
             echo "==> packing $name with $(basename "$upx_bin")"
-            "$upx_bin" --lzma --ultra-brute "$output"
+            "$upx_bin" --best "$output"
         fi
     fi
 
