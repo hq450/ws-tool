@@ -186,7 +186,8 @@ build_target() {
                 upx_bin=""
                 ;;
             armv5te)
-                upx_bin="$UPX_4_2_4"
+                echo "==> skipping UPX for $name (Linux 2.6.36 SMP I-cache coherency)"
+                upx_bin=""
                 ;;
             *) upx_bin="$UPX_5_0_2" ;;
         esac
