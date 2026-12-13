@@ -5,7 +5,7 @@ const http = std.http;
 const net = std.net;
 const process = std.process;
 
-const version_text = "0.1.3";
+const version_text = "0.1.4";
 
 const default_port: u16 = 8080;
 const max_header_value_len: usize = 4096;
@@ -105,6 +105,32 @@ fn installSignalHandlers() void {
     std.posix.sigaction(std.posix.SIG.INT, &act, null);
 }
 
+fn listenTcpCompat(address: std.net.Address, kernel_backlog: u31) !std.net.Server {
+    const posix = std.posix;
+    const sock_flags = posix.SOCK.STREAM | posix.SOCK.CLOEXEC;
+    const proto: u32 = if (address.any.family == posix.AF.UNIX) 0 else posix.IPPROTO.TCP;
+    const sockfd = try posix.socket(address.any.family, sock_flags, proto);
+    var s: std.net.Server = .{
+        .listen_address = undefined,
+        .stream = .{ .handle = sockfd },
+    };
+    errdefer s.stream.close();
+
+    try posix.setsockopt(sockfd, posix.SOL.SOCKET, posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1)));
+    if (@hasDecl(posix.SO, "REUSEPORT") and address.any.family != posix.AF.UNIX) {
+        posix.setsockopt(sockfd, posix.SOL.SOCKET, posix.SO.REUSEPORT, &std.mem.toBytes(@as(c_int, 1))) catch |err| switch (err) {
+            error.InvalidProtocolOption, error.OperationNotSupported => {},
+            else => return err,
+        };
+    }
+
+    var socklen = address.getOsSockLen();
+    try posix.bind(sockfd, &address.any, socklen);
+    try posix.listen(sockfd, kernel_backlog);
+    try posix.getsockname(sockfd, &s.listen_address.any, &socklen);
+    return s;
+}
+
 pub fn main() !void {
     const allocator = std.heap.c_allocator;
     const args = try std.process.argsAlloc(allocator);
@@ -114,7 +140,7 @@ pub fn main() !void {
     installSignalHandlers();
 
     const listen_addr = try parseListenAddress(config.address, config.port);
-    var server = try listen_addr.listen(.{ .reuse_address = true });
+    var server = try listenTcpCompat(listen_addr, 128);
     defer server.deinit();
 
     while (true) {
